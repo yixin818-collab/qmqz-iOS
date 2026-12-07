@@ -1,4 +1,4 @@
-# qmqz-iOS
+#全民枪战3.3怀旧版ios运行apk
 在Husk上运行的全民枪战修改单机版程序
 谷歌反重力编辑
 # Crisis Action 3.3 Cloud Mod (Husk iOS Edition)
