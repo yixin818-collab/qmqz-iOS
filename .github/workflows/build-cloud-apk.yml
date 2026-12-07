@@ -1,0 +1,171 @@
+name: Build Cloud APK (Husk 60FPS + Mod Menu)
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_ip:
+        description: "Cloud server IPv4 address (keeps :18080/android13 path)"
+        required: true
+        default: "101.32.95.157"
+        type: string
+      target_fps:
+        description: "Target FPS to force (with vSyncCount=0)"
+        required: true
+        default: "60"
+        type: string
+      source_tag:
+        description: "Source release tag containing CA-3.3-ashell.apk (falls back to Qmqz if v1 absent)"
+        required: false
+        default: "v1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SERVER_IP: ${{ inputs.server_ip }}
+      TARGET_FPS: ${{ inputs.target_fps }}
+      SOURCE_TAG: ${{ inputs.source_tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate workflow inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SERVER_IP" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid server_ip: $SERVER_IP"
+            exit 1
+          fi
+          if [[ ! "$TARGET_FPS" =~ ^[0-9]+$ ]] || (( TARGET_FPS < 1 || TARGET_FPS > 240 )); then
+            echo "::error::Invalid target_fps (must be 1..240): $TARGET_FPS"
+            exit 1
+          fi
+          echo "OUT_NAME=CA-3.3-cloud-${TARGET_FPS}fps-mod.apk" >> "$GITHUB_ENV"
+
+      - name: Install ARM64 cross-binutils
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+
+      - name: Ensure Android SDK build-tools with zipalign -P 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+
+          has_p16=0
+          if [[ -d "$SDK/build-tools" ]]; then
+            for za in "$SDK"/build-tools/*/zipalign; do
+              [[ -x "$za" ]] || continue
+              if ("$za" 2>&1 || true) | grep -q -- "-P "; then
+                has_p16=1
+                echo "Found 16 KiB capable zipalign: $za"
+                break
+              fi
+            done
+          fi
+          if (( has_p16 == 0 )); then
+            echo "Installing Android SDK build-tools;35.0.0 for zipalign -P 16 ..."
+            yes | "$SDKMGR" --sdk_root="$SDK" "build-tools;35.0.0" >/dev/null
+          fi
+
+          if ! ls "$SDK"/platforms/android-*/android.jar >/dev/null 2>&1; then
+            echo "Installing Android SDK platforms;android-35 ..."
+            yes | "$SDKMGR" --sdk_root="$SDK" "platforms;android-35" >/dev/null
+          fi
+
+      - name: Download source APK from private release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/src dist
+          TAG_TO_USE="${SOURCE_TAG:-v1}"
+          if gh release download "$TAG_TO_USE" -p "*.apk" -D work/src 2>/dev/null; then
+            echo "Downloaded source APK from release tag: $TAG_TO_USE"
+          else
+            echo "::notice::Release tag '$TAG_TO_USE' not found; searching source releases for CA-3.3-ashell.apk (excluding v2) ..."
+            RESOLVED_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '
+              ([.[] | select(.tag_name != "v2" and any(.assets[]?; .name == "CA-3.3-ashell.apk"))][0].tag_name)
+              // ([.[] | select(.tag_name != "v2" and any(.assets[]?; .name | endswith(".apk")))][0].tag_name)
+              // empty
+            ')"
+            if [[ -z "$RESOLVED_TAG" ]]; then
+              echo "::error::No source release with an .apk asset found in ${GITHUB_REPOSITORY}"
+              exit 1
+            fi
+            echo "Resolved source release tag: $RESOLVED_TAG"
+            gh release download "$RESOLVED_TAG" -p "*.apk" -D work/src
+            TAG_TO_USE="$RESOLVED_TAG"
+          fi
+          SRC_APK="$(find work/src -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [[ -z "$SRC_APK" || ! -f "$SRC_APK" ]]; then
+            echo "::error::Downloaded APK not found in work/src"
+            exit 1
+          fi
+          echo "SRC_APK=$SRC_APK" >> "$GITHUB_ENV"
+          echo "RESOLVED_SOURCE_TAG=$TAG_TO_USE" >> "$GITHUB_ENV"
+          ls -lh "$SRC_APK"
+
+      - name: Patch, repack, align (16 KiB), sign (v1+v2), and verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_apk.py \
+            --input-apk "$SRC_APK" \
+            --output-apk "dist/${OUT_NAME}" \
+            --server-ip "$SERVER_IP" \
+            --target-fps "$TARGET_FPS"
+
+      - name: Upload built APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CA-3.3-cloud-${{ inputs.target_fps }}fps-mod
+          path: dist/CA-3.3-cloud-${{ inputs.target_fps }}fps-mod.apk
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Release v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="dist/${OUT_NAME}"
+          NOTES=$(cat <<EOF
+          Automated build from \`${RESOLVED_SOURCE_TAG}\` for iOS Husk:
+          - Server endpoint: \`http://${SERVER_IP}:18080/android13\` (zero residual \`127.0.0.1:18080\`)
+          - Frame rate: \`${TARGET_FPS} FPS\` forced + \`QualitySettings.vSyncCount = 0\` + Husk-safe \`requestFrameRate\`
+          - Mod menu: \`ClassicPracticeMenu\` ASCII labels + dark high-contrast UI + safe-area coords + \`Input.GetTouch\` click fix
+          - Verification: surgical repack (no apktool), all \`.so\` STORED & 16 KiB aligned (\`zipalign -c -P 16 4\`), \`apksigner\` v1+v2 PASS
+          EOF
+          )
+          if gh release view v2 >/dev/null 2>&1; then
+            gh release upload v2 "$APK_PATH" --clobber
+            gh release edit v2 --title "v2 - Cloud ${TARGET_FPS}FPS Mod" --notes "$NOTES"
+          else
+            gh release create v2 "$APK_PATH" --title "v2 - Cloud ${TARGET_FPS}FPS Mod" --notes "$NOTES"
+          fi
+
+      - name: Write concise build summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIZE_MB=$(python3 -c "import os; print(f\"{os.path.getsize('dist/${OUT_NAME}') / (1024*1024):.1f}\")")
+          {
+            echo "### Build Result: \`${OUT_NAME}\` (${SIZE_MB} MiB)"
+            echo "- **Source**: Release \`${RESOLVED_SOURCE_TAG}\` (\`$(basename "$SRC_APK")\`)"
+            echo "- **Server**: \`http://${SERVER_IP}:18080/android13\` (zero \`127.0.0.1:18080\`)"
+            echo "- **FPS**: \`${TARGET_FPS} FPS\` + \`vSyncCount=0\` + safe \`LocalGameApplication.requestFrameRate\`"
+            echo "- **Mod Menu**: ASCII text + dark panel/buttons + safe-area + \`Input.GetTouch\` click fix"
+            echo "- **Modified**: \`global-metadata.dat\`, \`libil2cpp.so\`, \`classes.dex\`, \`res/ra.xml\`"
+            echo "- **Checks**: \`zipalign -c -P 16 4\` PASS, \`apksigner\` v1+v2 PASS, Husk patches intact"
+            echo "- **Release**: Uploaded to GitHub Release \`v2\` and workflow artifact"
+          } >> "$GITHUB_STEP_SUMMARY"
