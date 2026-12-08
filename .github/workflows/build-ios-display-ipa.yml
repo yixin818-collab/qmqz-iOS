@@ -1,0 +1,188 @@
+name: Build iOS 3.16.2 Display Verification IPA (Fullscreen + 120Hz)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Source release tag containing the decrypted 3.16.2 IPA"
+        required: false
+        default: "IOSipa"
+        type: string
+      bundle_id:
+        description: "Output CFBundleIdentifier (busts iOS 16:9 launch cache)"
+        required: false
+        default: "com.crisisfire.cmge.full"
+        type: string
+      target_fps:
+        description: "Target FPS (30..120, default 120 for ProMotion)"
+        required: false
+        default: "120"
+        type: string
+      release_tag:
+        description: "Target GitHub Release tag for publishing the built IPA"
+        required: false
+        default: "ios-display-test"
+        type: string
+  push:
+    branches:
+      - "feat/ios-display-*"
+    paths:
+      - "ios/**"
+      - "scripts/patch_ios_ipa.py"
+      - ".github/workflows/build-ios-display-ipa.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_TAG: ${{ inputs.source_tag || 'IOSipa' }}
+      BUNDLE_ID: ${{ inputs.bundle_id || 'com.crisisfire.cmge.full' }}
+      TARGET_FPS: ${{ inputs.target_fps || '120' }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'ios-display-test' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and Xcode toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::Invalid bundle_id: $BUNDLE_ID"
+            exit 1
+          fi
+          if [[ ! "$TARGET_FPS" =~ ^[0-9]+$ ]] || (( TARGET_FPS < 30 || TARGET_FPS > 120 )); then
+            echo "::error::Invalid target_fps (must be 30..120): $TARGET_FPS"
+            exit 1
+          fi
+          echo "OUT_NAME=CA-3.16.2-ios-fullscreen-${TARGET_FPS}fps.ipa" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile real LaunchScreen.storyboardc with Xcode ibtool
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work dist
+          ibtool --errors --warnings --notices \
+            --target-device iphone --target-device ipad \
+            --minimum-deployment-target 12.0 \
+            --compile work/LaunchScreen.storyboardc \
+            ios/LaunchScreen.storyboard
+          ls -la work/LaunchScreen.storyboardc
+          plutil -p work/LaunchScreen.storyboardc/Info.plist
+
+      - name: Compile libqmqz_display.dylib (arm64 iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=12.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall -Wextra -Wno-deprecated-declarations -Werror \
+            -framework Foundation -framework UIKit -framework QuartzCore \
+            -install_name @executable_path/Frameworks/libqmqz_display.dylib \
+            -o work/libqmqz_display.dylib \
+            ios/tweak/qmqz_display.m
+          file work/libqmqz_display.dylib
+          otool -L work/libqmqz_display.dylib
+
+      - name: Download source 3.16.2 IPA from release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/src work/extracted
+          gh release download "$SOURCE_TAG" -p "*.ipa" -D work/src
+          SRC_IPA="$(find work/src -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [[ -z "$SRC_IPA" || ! -f "$SRC_IPA" ]]; then
+            echo "::error::No .ipa asset found in release $SOURCE_TAG"
+            exit 1
+          fi
+          echo "SRC_IPA=$SRC_IPA" >> "$GITHUB_ENV"
+          ls -lh "$SRC_IPA"
+
+      - name: Extract IPA and apply surgical Mach-O / storyboard / Info.plist patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q "$SRC_IPA" -d work/extracted
+          APP_DIR="$(find work/extracted/Payload -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [[ -z "$APP_DIR" || ! -d "$APP_DIR" ]]; then
+            echo "::error::Payload/*.app not found in IPA"
+            exit 1
+          fi
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+
+          python3 scripts/patch_ios_ipa.py \
+            --app-dir "$APP_DIR" \
+            --storyboardc work/LaunchScreen.storyboardc \
+            --dylib work/libqmqz_display.dylib \
+            --bundle-id "$BUNDLE_ID" \
+            --target-fps "$TARGET_FPS"
+
+      - name: Ad-hoc sign and verify Mach-O / plist / bundle integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "$APP_DIR/cmge"
+          codesign --force --sign - --timestamp=none "$APP_DIR/Frameworks/libqmqz_display.dylib"
+          codesign --force --sign - --timestamp=none "$APP_DIR"
+          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          plutil -lint "$APP_DIR/Info.plist"
+          otool -L "$APP_DIR/cmge" | grep -F '@executable_path/Frameworks/libqmqz_display.dylib'
+          echo "=== vtool -show-build (verify original compatibility preserved) ==="
+          vtool -show-build "$APP_DIR/cmge"
+          echo "=== Key Info.plist fields ==="
+          plutil -p "$APP_DIR/Info.plist" | grep -E 'CFBundleIdentifier|UILaunchStoryboardName|UIStatusBarHidden|UIViewControllerBasedStatusBarAppearance|UISupportedInterfaceOrientations|UIInterfaceOrientation|CADisableMinimumFrameDurationOnPhone|QMQZTargetFPS|UIRequiresFullScreen' -A 3
+
+      - name: Repack IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_ABS="${PWD}/dist/${OUT_NAME}"
+          (cd work/extracted && zip -qry -3 "$OUT_ABS" Payload)
+          ls -lh "$OUT_ABS"
+
+      - name: Publish verification IPA to GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA_PATH="dist/${OUT_NAME}"
+          SIZE_MB=$(python3 -c "import os; print(f\"{os.path.getsize('${IPA_PATH}') / (1024*1024):.1f}\")")
+          NOTES=$(cat <<EOF
+          iOS 3.16.2 全面屏 / 状态栏 / 横屏 / ${TARGET_FPS}Hz 显示验证包（基于 Release \`${SOURCE_TAG}\` 构建，未改动服务端地址与登录逻辑）：
+          - **包名（防 iOS 启动框缓存）**：\`${BUNDLE_ID}\`
+          - **全面屏修复**：移除旧 \`LaunchScreen.nib\` 与 \`UILaunchStoryboardName~iphone\`，由 Xcode \`ibtool\` 编译真实 \`LaunchScreen.storyboardc\`，并注入 \`NSBundle loadNibNamed:\` 兼容桥接避免 Unity 4.7 SplashScreen 崩溃
+          - **强制横屏 + 隐藏状态栏**：静态 Patch \`UnityAppController::application:supportedInterfaceOrientationsForWindow:\`（\`0x1e -> 0x18\`）+ 运行时 Hook \`UnityViewControllerBase\` / \`SplashScreenController\` / \`UIApplication\` + \`Info.plist\` 横屏与隐藏状态栏配置
+          - **${TARGET_FPS}Hz ProMotion 解锁**：\`CADisableMinimumFrameDurationOnPhone=True\` + \`CADisplayLink\` Hook（使用 \`preferredFrameRateRange\` 绕开 Unity 4.7 旧 \`frameInterval > 0\` 断言）
+          - **原包兼容性**：保留纯 \`arm64\` 与原 \`LC_VERSION_MIN_IPHONEOS\`（min=7.0, sdk=12.1），仅 \`ad-hoc\` 签名（\`${SIZE_MB} MiB\`），下载后请用你常用的 iPhone 签名工具签装测试。
+          EOF
+          )
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$IPA_PATH" --clobber
+            gh release edit "$RELEASE_TAG" --title "iOS 3.16.2 Display Test (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+          else
+            gh release create "$RELEASE_TAG" "$IPA_PATH" --title "iOS 3.16.2 Display Test (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+          fi
+
+      - name: Write build summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIZE_MB=$(python3 -c "import os; print(f\"{os.path.getsize('dist/${OUT_NAME}') / (1024*1024):.1f}\")")
+          {
+            echo "### Build Result: \`${OUT_NAME}\` (${SIZE_MB} MiB)"
+            echo "- **Bundle ID**: \`${BUNDLE_ID}\`"
+            echo "- **LaunchScreen**: Real \`LaunchScreen.storyboardc\` compiled with Xcode \`ibtool\` (legacy \`LaunchScreen.nib\` removed)"
+            echo "- **Display / Input Tweak**: \`Frameworks/libqmqz_display.dylib\` (arm64, LaunchScreen bridge + Landscape lock + StatusBar hidden + ${TARGET_FPS}Hz ProMotion)"
+            echo "- **Mach-O Patch**: \`0x1010792c4\` orientation mask \`0x1e -> 0x18\` + \`LC_LOAD_DYLIB\` appended in header padding; original \`LC_VERSION_MIN_IPHONEOS\` preserved"
+            echo "- **Release**: Published to GitHub Release \`${RELEASE_TAG}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
