@@ -17,6 +17,7 @@ verify all ARM64 trampolines with exact signature assertions:
 """
 
 import argparse
+import re
 import shutil
 import struct
 import subprocess
@@ -27,12 +28,21 @@ from pathlib import Path
 HUSK_BYPASS_VA = 0x7A3F0C
 HUSK_BYPASS_INSN = 0x52800040  # mov w0, #0x2
 
+IL2CPP_RESOLVE_ICALL_VA = 0x4F8B78
 SET_TARGET_FPS_PATCH_VA = 0x10DEF04
 CLASSIC_BTN_CALL_VA = 0x665C34
 CLASSIC_BTN_VA = 0x665B94
 MOD_BTN_CALL_VA = 0x666078
 HS_BTN_CALL_VA = 0x666174
 DRAWXYC_BOX_CALL_VA = 0x666A88
+IS_LAN_IPV4_CHECK_VA = 0x7EA000
+IS_LAN_IPV4_TRUE_VA = 0x7EA05C
+
+# Verified Unity ABI anchors in libil2cpp.so
+INPUT_GET_TOUCH_SRET_VA = 0x1129378  # mov x19, x8
+INPUT_GET_TOUCH_SIZE_VA = 0x11293BC  # mov w2, #0x44 (68 bytes)
+TOUCH_GET_POS_VA = 0x1129118         # ldp s0, s1, [x0, #4]
+TOUCH_GET_PHASE_VA = 0x1129130       # ldr w0, [x0, #36]
 
 # Code cave inside PT_LOAD #0 (R E) existing 16 KiB page (0x162c000..0x1630000)
 LOAD0_OLD_SIZE = 0x162EAC8
@@ -43,8 +53,12 @@ CAVE_MAX_SIZE = LOAD0_NEW_SIZE - CAVE_VA  # 0x500 (1280 bytes)
 # 64 bytes of zero-initialized RW static state at tail of PT_LOAD #1 (.bss, same 16 KiB page)
 LOAD1_VADDR = 0x1635998
 LOAD1_OLD_MEMSZ = 0x3E9990
-LOAD1_NEW_MEMSZ = 0x3E99D0
-BSS_STATE_VA = LOAD1_VADDR + LOAD1_OLD_MEMSZ + 8  # 0x1a1f330 (16-byte aligned)
+BSS_STATE_VA = LOAD1_VADDR + LOAD1_OLD_MEMSZ + 8  # 0x1a1f330 (16-byte aligned, past __bss_end__ 0x1a1f328)
+BSS_STATE_SIZE = 0x40                             # [0x1a1f330, 0x1a1f370)
+LOAD1_NEW_MEMSZ = (BSS_STATE_VA + BSS_STATE_SIZE) - LOAD1_VADDR  # 0x3E99D8 (end 0x1a1f370)
+BSS_SH_ADDR = 0x17FF580
+BSS_OLD_SH_SIZE = 0x21FDA8
+BSS_NEW_SH_SIZE = (BSS_STATE_VA + BSS_STATE_SIZE) - BSS_SH_ADDR  # 0x21FDF0 (end 0x1a1f370)
 
 SYMBOLS = {
     "ClassicPracticeMenu_Btn": 0x665B94,
@@ -422,6 +436,8 @@ btn_trampoline:
     ret
 
 .align 2
+.global cave_data_start
+cave_data_start:
 .Lrect_mod_collapsed:
     .float 128.0, 100.0, 132.0, 60.0
 .Lrect_mod_expanded:
@@ -510,7 +526,9 @@ def update_elf_phdrs(buf: bytearray) -> None:
     if buf[:4] != b"\x7fELF" or buf[4] != 2 or buf[5] != 1:
         raise ValueError("Not a 64-bit little-endian ELF")
     e_phoff = struct.unpack_from("<Q", buf, 32)[0]
+    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
     e_phentsize, e_phnum = struct.unpack_from("<HH", buf, 54)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", buf, 58)
 
     load0_done = False
     load1_done = False
@@ -531,6 +549,152 @@ def update_elf_phdrs(buf: bytearray) -> None:
     if not load0_done or not load1_done:
         raise AssertionError(f"Expected PT_LOAD layout not found (load0={load0_done}, load1={load1_done})")
 
+    # Keep .bss section header sh_size consistent with expanded PT_LOAD #1 p_memsz
+    bss_sh_done = False
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type = struct.unpack_from("<I", buf, off + 4)[0]
+        sh_addr = struct.unpack_from("<Q", buf, off + 16)[0]
+        sh_size = struct.unpack_from("<Q", buf, off + 32)[0]
+        if sh_type == 8 and sh_addr == BSS_SH_ADDR and sh_size == BSS_OLD_SH_SIZE:  # SHT_NOBITS (.bss)
+            struct.pack_into("<Q", buf, off + 32, BSS_NEW_SH_SIZE)
+            bss_sh_done = True
+            break
+    if not bss_sh_done:
+        raise AssertionError("Expected .bss SHT_NOBITS section header not found")
+
+
+def verify_husk_and_abi_safety(buf: bytearray, exports: dict, cave_dis: str) -> None:
+    """Build-time hard assertions for Husk ARM64 rewriter, ABI, exception, and BSS safety."""
+    # Parse final PT_LOAD segments & .bss section from patched ELF buffer
+    e_phoff = struct.unpack_from("<Q", buf, 32)[0]
+    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", buf, 54)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", buf, 58)
+
+    pt_loads = []
+    rw_load = None
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from("<IIQQQQQQ", buf, off)
+        if p_type == 1:
+            pt_loads.append((p_vaddr, p_vaddr + p_memsz, p_flags))
+            if p_vaddr == LOAD1_VADDR:
+                rw_load = (p_vaddr, p_vaddr + p_memsz, p_flags)
+
+    # Assertion 1 (Husk rewriter safety): scan entire extended code cave [0x162eac8, 0x162f000)
+    data_start = exports["cave_data_start"]
+    if not (CAVE_VA < data_start <= LOAD0_NEW_SIZE):
+        raise AssertionError(f"Invalid cave_data_start: 0x{data_start:x}")
+
+    # 1a. No x18/w18 register usage anywhere in assembled cave instructions
+    for line in cave_dis.splitlines():
+        m = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+(.*)$", line)
+        if not m:
+            continue
+        va = int(m.group(1), 16)
+        if va >= data_start:
+            continue
+        insn_text = re.sub(r"<[^>]*>|//.*", "", m.group(2))
+        if re.search(r"\b[xw]18\b", insn_text):
+            raise AssertionError(f"Forbidden x18/w18 register used in code cave @ 0x{va:x}: {line.strip()}")
+
+    # 1b. Scan every 32-bit word in [LOAD0_OLD_SIZE, LOAD0_NEW_SIZE) for ADRP / MRS TPIDR_EL0
+    adrp_count = 0
+    for va in range(LOAD0_OLD_SIZE, LOAD0_NEW_SIZE, 4):
+        w = struct.unpack_from("<I", buf, va)[0]
+        if (w & 0xFFFFFFE0) == 0xD53BD040:
+            raise AssertionError(f"Forbidden MRS TPIDR_EL0 encoding 0x{w:08x} in code cave @ 0x{va:x}")
+        if (w & 0x9F000000) == 0x90000000:  # ADRP
+            if not (CAVE_VA <= va < data_start):
+                raise AssertionError(
+                    f"False-positive ADRP encoding 0x{w:08x} in non-code/data-pool region @ 0x{va:x}"
+                )
+            immlo = (w >> 29) & 0x3
+            immhi = (w >> 5) & 0x7FFFF
+            imm = (immhi << 2) | immlo
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            target_page = (va & ~0xFFF) + (imm << 12)
+            in_load = any((s & ~0xFFF) <= target_page < ((e + 0xFFF) & ~0xFFF) for s, e, _ in pt_loads)
+            if not in_load:
+                raise AssertionError(
+                    f"ADRP @ 0x{va:x} targets invalid page 0x{target_page:x} outside PT_LOAD segments"
+                )
+            adrp_count += 1
+
+    # Assertion 2 (ABI & exception safety):
+    # 2a. Verify Unity Input.GetTouch(int) sret ABI & UnityEngine.Touch struct offsets in libil2cpp.so
+    abi_checks = (
+        (INPUT_GET_TOUCH_SRET_VA, 0xAA0803F3, "Input_GetTouch mov x19, x8 (sret)"),
+        (INPUT_GET_TOUCH_SIZE_VA, 0x52800882, "Input_GetTouch mov w2, #0x44 (68B Touch)"),
+        (TOUCH_GET_POS_VA, 0x2D408400, "Touch::get_position ldp s0, s1, [x0, #4]"),
+        (TOUCH_GET_PHASE_VA, 0xB9402400, "Touch::get_phase ldr w0, [x0, #36]"),
+    )
+    for va, exp, desc in abi_checks:
+        got = struct.unpack_from("<I", buf, va)[0]
+        if got != exp:
+            raise AssertionError(f"Unity ABI check failed @ 0x{va:x} ({desc}): got 0x{got:08x}, expected 0x{exp:08x}")
+
+    # 2b. Zero calls to il2cpp_resolve_icall anywhere in cave code; Event_get_current must be followed by cbz x0
+    event_cur_checked = False
+    for va in range(CAVE_VA, data_start, 4):
+        w = struct.unpack_from("<I", buf, va)[0]
+        if (w & 0x7C000000) == 0x14000000:  # B / BL
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            target = va + (imm << 2)
+            if target == IL2CPP_RESOLVE_ICALL_VA:
+                raise AssertionError(f"Forbidden call to il2cpp_resolve_icall in code cave @ 0x{va:x}")
+            if target == SYMBOLS["Event_get_current"]:
+                nxt = struct.unpack_from("<I", buf, va + 4)[0]
+                if (nxt & 0xFF00001F) != 0xB4000000:  # cbz x0, <label>
+                    raise AssertionError(f"Missing cbz x0 NULL check after Event_get_current @ 0x{va:x}")
+                event_cur_checked = True
+    if not event_cur_checked:
+        raise AssertionError("Expected Event_get_current call with NULL guard in btn_trampoline not found")
+
+    # Assertion 3 (Static debounce region 0x1a1f330..0x1a1f370 memory boundary safety)
+    orig_rw_end = LOAD1_VADDR + LOAD1_OLD_MEMSZ
+    state_end = BSS_STATE_VA + BSS_STATE_SIZE
+    if rw_load is None:
+        raise AssertionError("RW PT_LOAD #1 segment missing")
+    rw_start, rw_end, rw_flags = rw_load
+    if (rw_flags & 0x6) != 0x6:  # PF_R | PF_W
+        raise AssertionError(f"PT_LOAD #1 is not RW: flags=0x{rw_flags:x}")
+    if BSS_STATE_VA < orig_rw_end or (BSS_STATE_VA % 16) != 0:
+        raise AssertionError(f"BSS_STATE_VA 0x{BSS_STATE_VA:x} overlaps original .bss (end 0x{orig_rw_end:x}) or unaligned")
+    if not (rw_start <= BSS_STATE_VA and state_end <= rw_end):
+        raise AssertionError(
+            f"BSS state [0x{BSS_STATE_VA:x}, 0x{state_end:x}) out of PT_LOAD #1 [0x{rw_start:x}, 0x{rw_end:x})"
+        )
+    if ((orig_rw_end - 1) >> 14) != ((state_end - 1) >> 14):
+        raise AssertionError(f"BSS state crosses 16 KiB page boundary: 0x{orig_rw_end:x} -> 0x{state_end:x}")
+
+    bss_verified = False
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type = struct.unpack_from("<I", buf, off + 4)[0]
+        sh_addr = struct.unpack_from("<Q", buf, off + 16)[0]
+        sh_size = struct.unpack_from("<Q", buf, off + 32)[0]
+        if sh_type == 8 and sh_addr == BSS_SH_ADDR:
+            if not (sh_addr <= BSS_STATE_VA and state_end <= sh_addr + sh_size):
+                raise AssertionError(
+                    f"BSS state [0x{BSS_STATE_VA:x}, 0x{state_end:x}) out of .bss [0x{sh_addr:x}, 0x{sh_addr+sh_size:x})"
+                )
+            bss_verified = True
+            break
+    if not bss_verified:
+        raise AssertionError(".bss section boundary verification failed")
+
+    print(
+        f"[il2cpp] Husk/ABI/BSS hard assertions PASS: "
+        f"0 x18, 0 TPIDR_EL0, {adrp_count} valid ADRP (0 in data pool), "
+        f"0 il2cpp_resolve_icall, Touch ABI & Event NULL check OK, "
+        f"BSS [0x{BSS_STATE_VA:x}, 0x{state_end:x}) within PT_LOAD #1 [0x{rw_start:x}, 0x{rw_end:x})."
+    )
+
 
 def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
     raw = bytearray(in_path.read_bytes())
@@ -543,8 +707,8 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
         )
 
     # 2. Verify code cave area is clean zero padding
-    if any(b != 0 for b in raw[CAVE_VA:LOAD0_NEW_SIZE]):
-        raise AssertionError(f"Non-zero bytes in code cave 0x{CAVE_VA:x}..0x{LOAD0_NEW_SIZE:x}")
+    if any(b != 0 for b in raw[LOAD0_OLD_SIZE:LOAD0_NEW_SIZE]):
+        raise AssertionError(f"Non-zero bytes in code cave 0x{LOAD0_OLD_SIZE:x}..0x{LOAD0_NEW_SIZE:x}")
 
     # Capture BEFORE disassembly of key patched sites
     before_fps = disasm_range(in_path, 0x10DEED8, 0x10DEF14)
@@ -553,11 +717,18 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
 
     # 3. Assemble trampolines
     cave_bytes, exports, cave_dis = assemble_cave(target_fps)
-    for req in ("fps_trampoline", "mod_btn_helper", "hs_btn_helper", "box_trampoline", "btn_trampoline"):
+    for req in (
+        "fps_trampoline",
+        "mod_btn_helper",
+        "hs_btn_helper",
+        "box_trampoline",
+        "btn_trampoline",
+        "cave_data_start",
+    ):
         if req not in exports:
             raise RuntimeError(f"Missing trampoline symbol: {req}")
 
-    # 4. Write code cave and expand PT_LOAD headers
+    # 4. Write code cave and expand PT_LOAD / .bss headers
     raw[CAVE_VA : CAVE_VA + len(cave_bytes)] = cave_bytes
     update_elf_phdrs(raw)
 
@@ -617,16 +788,31 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
         "ClassicPracticeMenu::Btn GUI::Button -> btn_trampoline",
     )
 
+    # Task 4: Allow public IPv4 (after canonical 4-octet validation) in LoginUI::IsLanIPv4
+    patch_u32(
+        raw,
+        IS_LAN_IPV4_CHECK_VA,
+        0x39408269,  # ldrb w9, [x19, #32]
+        encode_b(IS_LAN_IPV4_CHECK_VA, IS_LAN_IPV4_TRUE_VA, link=False),
+        "LoginUI::IsLanIPv4 allow valid public IPv4",
+    )
+
+    # 6. Run build-time Husk rewriter, ABI, exception, and BSS boundary hard assertions
+    verify_husk_and_abi_safety(raw, exports, cave_dis)
+
     out_path.write_bytes(raw)
 
-    # 6. Verify output disassembly and print before/after logs
+    # 7. Verify output disassembly and print before/after logs
     after_fps = disasm_range(out_path, 0x10DEED8, 0x10DEF14)
     after_btn = disasm_range(out_path, 0x665C20, 0x665C40)
     after_ongui = disasm_range(out_path, 0x666020, 0x666084)
     cave_end = CAVE_VA + len(cave_bytes)
     print("[il2cpp] Patched libil2cpp.so successfully:")
     print(f"  Preserved Husk startup bypass @ 0x{HUSK_BYPASS_VA:x}: mov w0, #0x2 (0x{HUSK_BYPASS_INSN:08x})")
-    print(f"  Code cave @ 0x{CAVE_VA:x}..0x{cave_end:x} ({len(cave_bytes)} bytes), BSS state @ 0x{BSS_STATE_VA:x}")
+    print(
+        f"  Code cave @ 0x{CAVE_VA:x}..0x{cave_end:x} ({len(cave_bytes)} bytes), "
+        f"BSS state @ 0x{BSS_STATE_VA:x}..0x{BSS_STATE_VA + BSS_STATE_SIZE:x}"
+    )
     trampolines = ("fps_trampoline", "mod_btn_helper", "hs_btn_helper", "box_trampoline", "btn_trampoline")
     for k in trampolines:
         print(f"    {k}: 0x{exports[k]:x}")
