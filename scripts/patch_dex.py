@@ -135,10 +135,11 @@ def patch_dex(
         removed_cnt = strip_local_classes(in_dex, stripped_dex)
 
         # Merge stripped original DEX + newly compiled com.crisisfire.local classes via d8
+        # Use --min-api 21 so d8 emits DEX 035 format matching the original APK for iOS Husk compatibility
         cmd_d8 = [
             str(d8_bin),
             "--min-api",
-            "24",
+            "21",
             "--lib",
             str(android_jar),
             "--output",
@@ -158,6 +159,8 @@ def patch_dex(
         subprocess.run([str(dexdump_bin), "-c", str(merged)], check=True, stdout=subprocess.DEVNULL)
 
         merged_bytes = merged.read_bytes()
+        if merged_bytes[:8] != b"dex\n035\x00":
+            raise AssertionError(f"Expected DEX 035 format, got header {merged_bytes[:8]!r}")
         if b"127.0.0.1" in merged_bytes:
             raise AssertionError("Residual '127.0.0.1' found in rebuilt classes.dex!")
         if server_ip.encode("utf-8") not in merged_bytes:
@@ -165,8 +168,8 @@ def patch_dex(
 
         shutil.copyfile(merged, out_dex)
         print(
-            f"[dex] Rebuilt classes.dex ({len(merged_bytes)} bytes): "
-            f"replaced {removed_cnt} com.crisisfire.local classes via javac+d8, "
+            f"[dex] Rebuilt classes.dex ({len(merged_bytes)} bytes, DEX 035): "
+            f"replaced {removed_cnt} com.crisisfire.local classes via javac+d8 (--min-api 21), "
             f"dexdump -c OK, zero 127.0.0.1."
         )
 

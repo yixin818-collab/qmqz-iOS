@@ -6,7 +6,7 @@ verify all ARM64 trampolines with exact signature assertions:
 
 1. Verifies existing Husk startup bypass (<Start>d__22::MoveNext @ 0x7a3f0c).
 2. Unlocks target FPS (default 60) in UnityEngine.Application::set_targetFrameRate
-   and forces QualitySettings.vSyncCount = 0 via il2cpp_resolve_icall.
+   via a safe no-throw trampoline (without calling stripped QualitySettings::set_vSyncCount).
 3. Fixes ClassicPracticeMenu (mod menu) for iOS Husk:
    - Pure white high-contrast text & dark opaque button/panel backdrops
    - Readable ASCII font sizes (22 / 20)
@@ -47,7 +47,6 @@ LOAD1_NEW_MEMSZ = 0x3E99D0
 BSS_STATE_VA = LOAD1_VADDR + LOAD1_OLD_MEMSZ + 8  # 0x1a1f330 (16-byte aligned)
 
 SYMBOLS = {
-    "il2cpp_resolve_icall": 0x4F8B78,
     "ClassicPracticeMenu_Btn": 0x665B94,
     "Screen_get_width": 0x10EB40C,
     "Screen_get_height": 0x10EB434,
@@ -94,19 +93,15 @@ fps_trampoline:
     // Entered via `b fps_trampoline` from UnityEngine.Application::set_targetFrameRate+0x2c.
     // On entry: x1 = resolved Application::set_targetFrameRate icall,
     //           [sp] = saved x20, [sp, #16] = saved x19, [sp, #24] = saved x30.
-    mov  x19, x1
-    adr  x0, str_set_vsync
-    bl   il2cpp_resolve_icall
-    cbz  x0, .Lset_fps
-    mov  x8, x0
-    mov  w0, #0
-    blr  x8
-.Lset_fps:
-    mov  x1, x19
+    // Force target frame rate argument w0 = target_fps, restore callee-saved registers,
+    // and jump directly to original set_targetFrameRate icall (no vSyncCount lookup, never throws).
     mov  w0, #{target_fps}
     ldp  x19, x30, [sp, #16]
     ldr  x20, [sp], #32
+    cbz  x1, .Lfps_ret
     br   x1
+.Lfps_ret:
+    ret
 
 .align 2
 .global mod_btn_helper
@@ -439,8 +434,6 @@ btn_trampoline:
     .float 0.12, 0.16, 0.24, 1.0
 .Lvirt_dims:
     .float 850.0, 1180.0
-str_set_vsync:
-    .asciz "UnityEngine.QualitySettings::set_vSyncCount"
 .align 2
 """
 
@@ -569,7 +562,7 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
     update_elf_phdrs(raw)
 
     # 5. Apply verified instruction patches
-    # Task 2: FPS unlock + vSyncCount=0
+    # Task 2: FPS unlock (safe no-throw trampoline, no vSyncCount lookup)
     patch_u32(
         raw,
         SET_TARGET_FPS_PATCH_VA,
