@@ -142,7 +142,7 @@ jobs:
           NOTES=$(cat <<EOF
           Automated build from \`${RESOLVED_SOURCE_TAG}\` for iOS Husk:
           - Server endpoint: \`http://${SERVER_IP}:18080/android13\` (zero residual \`127.0.0.1:18080\`)
-          - Frame rate: \`${TARGET_FPS} FPS\` forced via safe no-throw trampoline + Husk-safe \`requestFrameRate\` (DEX 035)
+          - Frame rate: \`${TARGET_FPS} FPS\` forced via safe no-throw trampoline + Husk-safe \`requestFrameRate\` (DEX 037)
           - Mod menu: \`ClassicPracticeMenu\` ASCII labels + dark high-contrast UI + safe-area coords + \`Input.GetTouch\` click fix
           - Verification: surgical repack (no apktool), all \`.so\` STORED & 16 KiB aligned (\`zipalign -c -P 16 4\`), \`apksigner\` v1+v2 PASS
           EOF
@@ -163,9 +163,9 @@ jobs:
             echo "### Build Result: \`${OUT_NAME}\` (${SIZE_MB} MiB)"
             echo "- **Source**: Release \`${RESOLVED_SOURCE_TAG}\` (\`$(basename "$SRC_APK")\`)"
             echo "- **Server**: \`http://${SERVER_IP}:18080/android13\` (zero \`127.0.0.1:18080\`)"
-            echo "- **FPS**: \`${TARGET_FPS} FPS\` safe no-throw trampoline + safe \`LocalGameApplication.requestFrameRate\` (DEX 035)"
+            echo "- **FPS**: \`${TARGET_FPS} FPS\` safe no-throw trampoline + safe \`LocalGameApplication.requestFrameRate\` (DEX 037)"
             echo "- **Mod Menu**: ASCII text + dark panel/buttons + safe-area + \`Input.GetTouch\` click fix"
-            echo "- **Modified**: \`global-metadata.dat\`, \`libil2cpp.so\`, \`classes.dex\` (DEX 035), \`res/ra.xml\`"
+            echo "- **Modified**: \`global-metadata.dat\`, \`libil2cpp.so\`, \`classes.dex\` (DEX 037), \`res/ra.xml\`"
             echo "- **Checks**: \`zipalign -c -P 16 4\` PASS, \`apksigner\` v1+v2 PASS, Husk patches intact"
             echo "- **Release**: Uploaded to GitHub Release \`v2\` and workflow artifact"
           } >> "$GITHUB_STEP_SUMMARY"

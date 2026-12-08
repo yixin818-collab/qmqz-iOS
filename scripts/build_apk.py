@@ -444,7 +444,7 @@ def main():
     print(f"Server URL : http://{server_ip}:18080/android13 (zero residual 127.0.0.1:18080)")
     print(f"Frame Rate : {target_fps} FPS forced (safe no-throw trampoline) + safe Java requestFrameRate")
     print("Mod Menu   : ClassicPracticeMenu ASCII text + high-contrast dark UI + safe-area + Input.GetTouch click fix")
-    print("Modified   : global-metadata.dat, lib/arm64-v8a/libil2cpp.so, classes.dex (DEX 035), res/ra.xml")
+    print("Modified   : global-metadata.dat, lib/arm64-v8a/libil2cpp.so, classes.dex (DEX 037), res/ra.xml")
     print("Preserved  : libunity.so, libmain.so, Husk bypass @ 0x7a3f0c (SHA-256 & insn verified)")
     print(f"Alignment  : {len(res['so_entries'])} .so STORED & 16 KiB aligned (zipalign -c -P 16 4 PASS)")
     print("Signature  : apksigner v1+v2 PASS")
