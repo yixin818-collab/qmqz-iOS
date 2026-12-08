@@ -224,11 +224,21 @@ def verify_final_apk(
         if server_ip.encode("utf-8") not in dex_blob:
             raise AssertionError(f"Expected {server_ip!r} missing from {MOD_DEX}!")
 
-        # Check Husk bypass still intact in final libil2cpp.so
+        # Check Husk bypass and remote-server patches are intact in final libil2cpp.so
         il2cpp_blob = zf.read(MOD_IL2CPP)
-        husk_insn = struct.unpack_from("<I", il2cpp_blob, 0x7A3F0C)[0]
-        if husk_insn != 0x52800040:
-            raise AssertionError(f"Husk startup patch broken in final APK: 0x{husk_insn:08x}")
+        il2cpp_checks = (
+            (0x7A3F0C, 0x52800040, "Husk startup patch"),
+            (0x578944, 0xD65F03C0, "EditorLocalPlatform::RequireLoopbackHost ret"),
+            (0x578804, 0xD65F03C0, "EditorLocalPlatform::RequireLocalUrl ret"),
+            (0xB21278, 0x17FFFFF8, "ConnectionObject::LocalGameAddress allow public IPv4"),
+            (0x7EA000, 0x14000017, "LoginUI::IsLanIPv4 allow public IPv4"),
+        )
+        for va, expected_insn, label in il2cpp_checks:
+            got_insn = struct.unpack_from("<I", il2cpp_blob, va)[0]
+            if got_insn != expected_insn:
+                raise AssertionError(
+                    f"{label} broken in final APK @ 0x{va:x}: got 0x{got_insn:08x}, expected 0x{expected_insn:08x}"
+                )
 
     # 4. Verify res/ra.xml via aapt2 dump xmltree
     nsc_tree = subprocess.check_output(
@@ -442,6 +452,7 @@ def main():
     print("\n================ BUILD SUMMARY ================")
     print(f"Output APK : {args.output_apk.name} ({res['final_size'] / (1024 * 1024):.1f} MiB)")
     print(f"Server URL : http://{server_ip}:18080/android13 (zero residual 127.0.0.1:18080)")
+    print("Remote Net : RequireLoopbackHost/RequireLocalUrl (ret) + LocalGameAddress/IsLanIPv4 (public IPv4 PASS)")
     print(f"Frame Rate : {target_fps} FPS forced (safe no-throw trampoline) + safe Java requestFrameRate")
     print("Mod Menu   : ClassicPracticeMenu ASCII text + high-contrast dark UI + safe-area + Input.GetTouch click fix")
     print("Modified   : global-metadata.dat, lib/arm64-v8a/libil2cpp.so, classes.dex (DEX 037), res/ra.xml")

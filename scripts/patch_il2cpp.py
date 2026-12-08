@@ -14,6 +14,11 @@ verify all ARM64 trampolines with exact signature assertions:
    - Bulletproof Touch/Click handler in ClassicPracticeMenu::Btn combining
      GUI.Button with direct Input.GetTouch (TouchPhase.Began) and
      Input.GetMouseButtonDown(0) fallback on Repaint + unified debounce.
+4. Allows remote/public server connections (e.g. cloud test server IPv4):
+   - LoginUI::IsLanIPv4 (0x7ea000): accept any canonical 4-octet IPv4
+   - ConnectionObject::LocalGameAddress (0xb21278): accept any 4-byte IPv4
+   - EditorLocalPlatform::RequireLoopbackHost (0x578944): immediate void `ret`
+   - EditorLocalPlatform::RequireLocalUrl (0x578804): immediate void `ret`
 """
 
 import argparse
@@ -27,6 +32,7 @@ from pathlib import Path
 # Verified static addresses in CA-3.3-ashell.apk libil2cpp.so (VA == file offset for < 0x1630000)
 HUSK_BYPASS_VA = 0x7A3F0C
 HUSK_BYPASS_INSN = 0x52800040  # mov w0, #0x2
+ARM64_RET_INSN = 0xD65F03C0    # ret
 
 IL2CPP_RESOLVE_ICALL_VA = 0x4F8B78
 SET_TARGET_FPS_PATCH_VA = 0x10DEF04
@@ -37,6 +43,10 @@ HS_BTN_CALL_VA = 0x666174
 DRAWXYC_BOX_CALL_VA = 0x666A88
 IS_LAN_IPV4_CHECK_VA = 0x7EA000
 IS_LAN_IPV4_TRUE_VA = 0x7EA05C
+REQUIRE_LOCAL_URL_VA = 0x578804
+REQUIRE_LOOPBACK_HOST_VA = 0x578944
+LOCAL_GAME_ADDR_CHECK_VA = 0xB21278
+LOCAL_GAME_ADDR_TRUE_VA = 0xB21258
 
 # Verified Unity ABI anchors in libil2cpp.so
 INPUT_GET_TOUCH_SRET_VA = 0x1129378  # mov x19, x8
@@ -714,6 +724,9 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
     before_fps = disasm_range(in_path, 0x10DEED8, 0x10DEF14)
     before_btn = disasm_range(in_path, 0x665C20, 0x665C40)
     before_ongui = disasm_range(in_path, 0x666020, 0x666084)
+    before_req_loopback = disasm_range(in_path, REQUIRE_LOOPBACK_HOST_VA, REQUIRE_LOOPBACK_HOST_VA + 0x10)
+    before_req_local_url = disasm_range(in_path, REQUIRE_LOCAL_URL_VA, REQUIRE_LOCAL_URL_VA + 0x10)
+    before_local_game_addr = disasm_range(in_path, LOCAL_GAME_ADDR_CHECK_VA - 0x8, LOCAL_GAME_ADDR_CHECK_VA + 0x10)
 
     # 3. Assemble trampolines
     cave_bytes, exports, cave_dis = assemble_cave(target_fps)
@@ -788,13 +801,34 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
         "ClassicPracticeMenu::Btn GUI::Button -> btn_trampoline",
     )
 
-    # Task 4: Allow public IPv4 (after canonical 4-octet validation) in LoginUI::IsLanIPv4
+    # Task 4: Allow remote/public IPv4 game & room server connections (bypass dev-only loopback/LAN guards)
     patch_u32(
         raw,
         IS_LAN_IPV4_CHECK_VA,
         0x39408269,  # ldrb w9, [x19, #32]
         encode_b(IS_LAN_IPV4_CHECK_VA, IS_LAN_IPV4_TRUE_VA, link=False),
         "LoginUI::IsLanIPv4 allow valid public IPv4",
+    )
+    patch_u32(
+        raw,
+        LOCAL_GAME_ADDR_CHECK_VA,
+        0x39408268,  # ldrb w8, [x19, #32]
+        encode_b(LOCAL_GAME_ADDR_CHECK_VA, LOCAL_GAME_ADDR_TRUE_VA, link=False),
+        "ConnectionObject::LocalGameAddress allow valid public IPv4",
+    )
+    patch_u32(
+        raw,
+        REQUIRE_LOOPBACK_HOST_VA,
+        0xD100C3FF,  # sub sp, sp, #0x30
+        ARM64_RET_INSN,
+        "EditorLocalPlatform::RequireLoopbackHost early void return",
+    )
+    patch_u32(
+        raw,
+        REQUIRE_LOCAL_URL_VA,
+        0xA9BE53F5,  # stp x21, x20, [sp, #-32]!
+        ARM64_RET_INSN,
+        "EditorLocalPlatform::RequireLocalUrl early void return",
     )
 
     # 6. Run build-time Husk rewriter, ABI, exception, and BSS boundary hard assertions
@@ -806,9 +840,18 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
     after_fps = disasm_range(out_path, 0x10DEED8, 0x10DEF14)
     after_btn = disasm_range(out_path, 0x665C20, 0x665C40)
     after_ongui = disasm_range(out_path, 0x666020, 0x666084)
+    after_req_loopback = disasm_range(out_path, REQUIRE_LOOPBACK_HOST_VA, REQUIRE_LOOPBACK_HOST_VA + 0x10)
+    after_req_local_url = disasm_range(out_path, REQUIRE_LOCAL_URL_VA, REQUIRE_LOCAL_URL_VA + 0x10)
+    after_local_game_addr = disasm_range(out_path, LOCAL_GAME_ADDR_CHECK_VA - 0x8, LOCAL_GAME_ADDR_CHECK_VA + 0x10)
     cave_end = CAVE_VA + len(cave_bytes)
     print("[il2cpp] Patched libil2cpp.so successfully:")
     print(f"  Preserved Husk startup bypass @ 0x{HUSK_BYPASS_VA:x}: mov w0, #0x2 (0x{HUSK_BYPASS_INSN:08x})")
+    print(
+        f"  Remote server bypasses: RequireLoopbackHost@0x{REQUIRE_LOOPBACK_HOST_VA:x} (ret), "
+        f"RequireLocalUrl@0x{REQUIRE_LOCAL_URL_VA:x} (ret), "
+        f"LocalGameAddress@0x{LOCAL_GAME_ADDR_CHECK_VA:x} (b 0x{LOCAL_GAME_ADDR_TRUE_VA:x}), "
+        f"IsLanIPv4@0x{IS_LAN_IPV4_CHECK_VA:x} (b 0x{IS_LAN_IPV4_TRUE_VA:x})"
+    )
     print(
         f"  Code cave @ 0x{CAVE_VA:x}..0x{cave_end:x} ({len(cave_bytes)} bytes), "
         f"BSS state @ 0x{BSS_STATE_VA:x}..0x{BSS_STATE_VA + BSS_STATE_SIZE:x}"
@@ -817,6 +860,18 @@ def patch_il2cpp(in_path: Path, out_path: Path, target_fps: int) -> None:
     for k in trampolines:
         print(f"    {k}: 0x{exports[k]:x}")
 
+    print("\n--- BEFORE: EditorLocalPlatform::RequireLoopbackHost (0x578944) ---")
+    print(before_req_loopback.strip())
+    print("\n--- AFTER: EditorLocalPlatform::RequireLoopbackHost (0x578944) ---")
+    print(after_req_loopback.strip())
+    print("\n--- BEFORE: EditorLocalPlatform::RequireLocalUrl (0x578804) ---")
+    print(before_req_local_url.strip())
+    print("\n--- AFTER: EditorLocalPlatform::RequireLocalUrl (0x578804) ---")
+    print(after_req_local_url.strip())
+    print("\n--- BEFORE: ConnectionObject::LocalGameAddress IPv4 check (0xb21270) ---")
+    print(before_local_game_addr.strip())
+    print("\n--- AFTER: ConnectionObject::LocalGameAddress IPv4 check (0xb21270) ---")
+    print(after_local_game_addr.strip())
     print("\n--- BEFORE: UnityEngine.Application::set_targetFrameRate (0x10deed8) ---")
     print(before_fps.strip())
     print("\n--- AFTER: UnityEngine.Application::set_targetFrameRate (0x10deed8) ---")
