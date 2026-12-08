@@ -14,6 +14,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 
 static NSInteger qmqz_targetFPS(void) {
     static NSInteger cached = 0;
@@ -26,6 +28,34 @@ static NSInteger qmqz_targetFPS(void) {
         cached = fps;
     });
     return cached;
+}
+
+static BOOL qmqz_debugHUDEnabled(void) {
+    id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"QMQZDebugHUD"];
+    return [val respondsToSelector:@selector(boolValue)] && [val boolValue];
+}
+
+static NSString *qmqz_readMainBinaryBuildInfo(void) {
+    const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!hdr || hdr->magic != MH_MAGIC_64) return @"macho=?";
+    const uint8_t *ptr = (const uint8_t *)(hdr + 1);
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)ptr;
+        if (lc->cmd == LC_BUILD_VERSION) {
+            const struct build_version_command *bvc = (const struct build_version_command *)ptr;
+            return [NSString stringWithFormat:@"BV(p=%u,%u.%u/%u.%u)",
+                    bvc->platform,
+                    (bvc->minos >> 16) & 0xffff, (bvc->minos >> 8) & 0xff,
+                    (bvc->sdk >> 16) & 0xffff, (bvc->sdk >> 8) & 0xff];
+        } else if (lc->cmd == LC_VERSION_MIN_IPHONEOS) {
+            const struct version_min_command *vmc = (const struct version_min_command *)ptr;
+            return [NSString stringWithFormat:@"VM(%u.%u/%u.%u)",
+                    (vmc->version >> 16) & 0xffff, (vmc->version >> 8) & 0xff,
+                    (vmc->sdk >> 16) & 0xffff, (vmc->sdk >> 8) & 0xff];
+        }
+        ptr += lc->cmdsize;
+    }
+    return @"ver=none";
 }
 
 typedef void (*VoidIMP)(id, SEL);
@@ -159,7 +189,7 @@ static void qmqz_appSetStatusBarHiddenAnim(id self, SEL _cmd, BOOL hidden, NSInt
     }
 }
 
-// --- NSBundle LaunchScreen.nib -> LaunchScreen.storyboardc bridge ---
+// --- NSBundle LaunchScreen.nib -> fullscreen black view / storyboard bridge ---
 
 static NSArray *qmqz_loadNibNamed(NSBundle *self, SEL _cmd, NSString *name, id owner, NSDictionary *options) {
     if ([name isEqualToString:@"LaunchScreen"] && [self pathForResource:name ofType:@"nib"] == nil) {
@@ -189,6 +219,110 @@ static NSArray *qmqz_loadNibNamed(NSBundle *self, SEL _cmd, NSString *name, id o
     return nil;
 }
 
+// --- Compact tap-to-hide Diagnostic HUD (only when QMQZDebugHUD=true) ---
+
+static BOOL qmqz_hudDismissed = NO;
+
+@interface QMQZDebugBanner : UILabel
+@end
+
+@implementation QMQZDebugBanner
+- (void)qmqz_dismiss {
+    qmqz_hudDismissed = YES;
+    [self removeFromSuperview];
+}
+@end
+
+static UIWindow *qmqz_findActiveWindow(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w.isKeyWindow) return w;
+                }
+                if (ws.windows.count > 0) return ws.windows.firstObject;
+            }
+        }
+    }
+    UIWindow *kw = app.keyWindow;
+    if (kw) return kw;
+    return app.windows.firstObject;
+}
+
+static void qmqz_refreshDebugHUD(void) {
+    if (qmqz_hudDismissed || !qmqz_debugHUDEnabled()) return;
+
+    UIWindow *win = qmqz_findActiveWindow();
+    if (!win) return;
+
+    // Also kick rootViewController status bar / home indicator refresh
+    UIViewController *rvc = win.rootViewController;
+    if (rvc) {
+        [rvc setNeedsStatusBarAppearanceUpdate];
+        if (@available(iOS 11.0, *)) {
+            [rvc setNeedsUpdateOfHomeIndicatorAutoHidden];
+            [rvc setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        }
+    }
+
+    UIScreen *scr = win.screen ?: [UIScreen mainScreen];
+    CGRect sb = scr.bounds;
+    CGRect nb = scr.nativeBounds;
+    CGRect wb = win.bounds;
+    NSBundle *mb = [NSBundle mainBundle];
+    NSDictionary *info = mb.infoDictionary;
+    NSString *bid = mb.bundleIdentifier ?: @"?";
+    NSString *minOS = info[@"MinimumOSVersion"] ?: @"-";
+    NSString *dtSDK = info[@"DTSDKName"] ?: @"-";
+    NSString *lsKey = (info[@"UILaunchScreen"] != nil) ? @"Y" : @"N";
+    NSString *sbName = info[@"UILaunchStoryboardName"] ?: @"-";
+    NSString *bv = qmqz_readMainBinaryBuildInfo();
+    NSInteger maxFPS = 60;
+    if (@available(iOS 10.3, *)) {
+        maxFPS = scr.maximumFramesPerSecond;
+    }
+
+    NSString *text = [NSString stringWithFormat:
+        @"QMQZ-v2 | %@ | %@ | maxFPS:%ld\n"
+        @"scr:%.0fx%.0f@%.0fx nat:%.0fx%.0f win:%.0fx%.0f | ls:%@ sb:%@ min:%@ dt:%@",
+        bid, bv, (long)maxFPS,
+        sb.size.width, sb.size.height, scr.scale,
+        nb.size.width, nb.size.height,
+        wb.size.width, wb.size.height,
+        lsKey, sbName, minOS, dtSDK];
+
+    NSLog(@"[qmqz_display] HUD: %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" || "]);
+
+    static const NSInteger kHudTag = 0x514D515A;
+    QMQZDebugBanner *hud = (QMQZDebugBanner *)[win viewWithTag:kHudTag];
+    if (!hud) {
+        CGFloat w = MIN(wb.size.width - 16.0, 560.0);
+        if (w < 240.0) w = wb.size.width;
+        hud = [[QMQZDebugBanner alloc] initWithFrame:CGRectMake((wb.size.width - w) * 0.5, 4.0, w, 30.0)];
+        hud.tag = kHudTag;
+        hud.numberOfLines = 2;
+        hud.textAlignment = NSTextAlignmentCenter;
+        hud.font = [UIFont monospacedSystemFontOfSize:9.0 weight:UIFontWeightSemibold];
+        hud.textColor = [UIColor colorWithRed:0.25 green:1.0 blue:0.45 alpha:1.0];
+        hud.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.75];
+        hud.layer.cornerRadius = 6.0;
+        hud.layer.masksToBounds = YES;
+        hud.userInteractionEnabled = YES;
+        hud.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:hud action:@selector(qmqz_dismiss)];
+        [hud addGestureRecognizer:tap];
+        [win addSubview:hud];
+    } else {
+        CGFloat w = MIN(wb.size.width - 16.0, 560.0);
+        if (w < 240.0) w = wb.size.width;
+        hud.frame = CGRectMake((wb.size.width - w) * 0.5, 4.0, w, 30.0);
+        [win bringSubviewToFront:hud];
+    }
+    hud.text = text;
+}
+
 static IMP qmqz_replaceMethod(Class cls, SEL sel, IMP newImp, const char *types) {
     if (!cls) return NULL;
     Method m = class_getInstanceMethod(cls, sel);
@@ -215,7 +349,7 @@ static void qmqz_patchViewControllerClass(const char *clsName, BOOL lockLandscap
 __attribute__((constructor))
 static void qmqz_display_init(void) {
     @autoreleasepool {
-        // 1. Bridge Unity 4.7 SplashScreen's loadNibNamed:@"LaunchScreen" to LaunchScreen.storyboardc
+        // 1. Bridge Unity 4.7 SplashScreen's loadNibNamed:@"LaunchScreen"
         orig_loadNibNamed = (LoadNibIMP)qmqz_replaceMethod(
             [NSBundle class],
             @selector(loadNibNamed:owner:options:),
@@ -252,7 +386,8 @@ static void qmqz_display_init(void) {
             );
         }
 
-        // 4. Force landscape + hide status bar + auto-hide home indicator on Unity/Splash VCs
+        // 4. Force landscape + hide status bar + auto-hide home indicator on UIViewController & Unity/Splash VCs
+        qmqz_patchViewControllerClass("UIViewController", NO);
         qmqz_patchViewControllerClass("UnityViewControllerBase", YES);
         qmqz_patchViewControllerClass("UnityDefaultViewController", YES);
         qmqz_patchViewControllerClass("UnityPortraitOnlyViewController", YES);
@@ -283,7 +418,25 @@ static void qmqz_display_init(void) {
             );
         }
 
-        NSLog(@"[qmqz_display] Initialized: fullscreen storyboard bridge, landscape lock, status bar hidden, targetFPS=%ld",
-              (long)qmqz_targetFPS());
+        // 6. Schedule optional diagnostic HUD after Unity creates its window
+        if (qmqz_debugHUDEnabled()) {
+            [[NSNotificationCenter defaultCenter]
+                addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                (void)note;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    qmqz_refreshDebugHUD();
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    qmqz_refreshDebugHUD();
+                });
+            }];
+        }
+
+        NSLog(@"[qmqz_display] Initialized v2: %@ targetFPS=%ld debugHUD=%d",
+              qmqz_readMainBinaryBuildInfo(), (long)qmqz_targetFPS(), qmqz_debugHUDEnabled() ? 1 : 0);
     }
 }
+

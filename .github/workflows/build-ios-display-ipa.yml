@@ -11,12 +11,17 @@ on:
       bundle_id:
         description: "Output CFBundleIdentifier (busts iOS 16:9 launch cache)"
         required: false
-        default: "com.crisisfire.cmge.full"
+        default: "com.crisisfire.cmge.full2"
         type: string
       target_fps:
         description: "Target FPS (30..120, default 120 for ProMotion)"
         required: false
         default: "120"
+        type: string
+      debug_hud:
+        description: "Enable compact tap-to-hide diagnostic HUD (true/false)"
+        required: false
+        default: "true"
         type: string
       release_tag:
         description: "Target GitHub Release tag for publishing the built IPA"
@@ -40,9 +45,12 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOURCE_TAG: ${{ inputs.source_tag || 'IOSipa' }}
-      BUNDLE_ID: ${{ inputs.bundle_id || 'com.crisisfire.cmge.full' }}
+      BUNDLE_ID: ${{ inputs.bundle_id || 'com.crisisfire.cmge.full2' }}
       TARGET_FPS: ${{ inputs.target_fps || '120' }}
+      DEBUG_HUD: ${{ inputs.debug_hud || 'true' }}
       RELEASE_TAG: ${{ inputs.release_tag || 'ios-display-test' }}
+      MIN_OS: "13.0"
+      TARGET_SDK: "18.5"
 
     steps:
       - name: Checkout repository
@@ -60,22 +68,10 @@ jobs:
             echo "::error::Invalid target_fps (must be 30..120): $TARGET_FPS"
             exit 1
           fi
-          echo "OUT_NAME=CA-3.16.2-ios-fullscreen-${TARGET_FPS}fps.ipa" >> "$GITHUB_ENV"
+          echo "OUT_NAME=CA-3.16.2-ios-fullscreen-${TARGET_FPS}fps-v2.ipa" >> "$GITHUB_ENV"
+          mkdir -p work dist
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-
-      - name: Compile real LaunchScreen.storyboardc with Xcode ibtool
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p work dist
-          ibtool --errors --warnings --notices \
-            --target-device iphone --target-device ipad \
-            --minimum-deployment-target 12.0 \
-            --compile work/LaunchScreen.storyboardc \
-            ios/LaunchScreen.storyboard
-          ls -la work/LaunchScreen.storyboardc
-          plutil -p work/LaunchScreen.storyboardc/Info.plist
 
       - name: Compile libqmqz_display.dylib (arm64 iOS)
         shell: bash
@@ -83,7 +79,7 @@ jobs:
           set -euo pipefail
           xcrun --sdk iphoneos clang \
             -arch arm64 \
-            -miphoneos-version-min=12.0 \
+            -miphoneos-version-min="${MIN_OS}" \
             -dynamiclib \
             -fobjc-arc \
             -O2 \
@@ -94,6 +90,7 @@ jobs:
             ios/tweak/qmqz_display.m
           file work/libqmqz_display.dylib
           otool -L work/libqmqz_display.dylib
+          vtool -show-build work/libqmqz_display.dylib
 
       - name: Download source 3.16.2 IPA from release
         shell: bash
@@ -109,7 +106,7 @@ jobs:
           echo "SRC_IPA=$SRC_IPA" >> "$GITHUB_ENV"
           ls -lh "$SRC_IPA"
 
-      - name: Extract IPA and apply surgical Mach-O / storyboard / Info.plist patches
+      - name: Extract IPA, upgrade Mach-O LC_BUILD_VERSION via vtool, and apply surgical patches
         shell: bash
         run: |
           set -euo pipefail
@@ -121,12 +118,28 @@ jobs:
           fi
           echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
 
+          echo "=== Before vtool ==="
+          vtool -show-build "$APP_DIR/cmge"
+          codesign --remove-signature "$APP_DIR/cmge" || true
+          vtool -replace -set-build-version ios "${MIN_OS}" "${TARGET_SDK}" \
+            -output "$APP_DIR/cmge.vtool" "$APP_DIR/cmge"
+          mv "$APP_DIR/cmge.vtool" "$APP_DIR/cmge"
+          echo "=== After vtool ==="
+          vtool -show-build "$APP_DIR/cmge"
+
+          HUD_FLAG=()
+          if [[ "$DEBUG_HUD" == "true" ]]; then
+            HUD_FLAG=(--debug-hud)
+          fi
+
           python3 scripts/patch_ios_ipa.py \
             --app-dir "$APP_DIR" \
-            --storyboardc work/LaunchScreen.storyboardc \
             --dylib work/libqmqz_display.dylib \
             --bundle-id "$BUNDLE_ID" \
-            --target-fps "$TARGET_FPS"
+            --target-fps "$TARGET_FPS" \
+            --min-os "$MIN_OS" \
+            --sdk-ver "$TARGET_SDK" \
+            "${HUD_FLAG[@]}"
 
       - name: Ad-hoc sign and verify Mach-O / plist / bundle integrity
         shell: bash
@@ -138,10 +151,13 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
           plutil -lint "$APP_DIR/Info.plist"
           otool -L "$APP_DIR/cmge" | grep -F '@executable_path/Frameworks/libqmqz_display.dylib'
-          echo "=== vtool -show-build (verify original compatibility preserved) ==="
-          vtool -show-build "$APP_DIR/cmge"
+          echo "=== vtool -show-build (verify LC_BUILD_VERSION IOS minos=${MIN_OS} sdk=${TARGET_SDK}) ==="
+          vtool -show-build "$APP_DIR/cmge" | tee work/vtool_after.txt
+          grep -q "LC_BUILD_VERSION" work/vtool_after.txt
+          grep -q "minos ${MIN_OS}" work/vtool_after.txt
+          grep -q "sdk ${TARGET_SDK}" work/vtool_after.txt
           echo "=== Key Info.plist fields ==="
-          plutil -p "$APP_DIR/Info.plist" | grep -E 'CFBundleIdentifier|UILaunchStoryboardName|UIStatusBarHidden|UIViewControllerBasedStatusBarAppearance|UISupportedInterfaceOrientations|UIInterfaceOrientation|CADisableMinimumFrameDurationOnPhone|QMQZTargetFPS|UIRequiresFullScreen' -A 3
+          plutil -p "$APP_DIR/Info.plist" | grep -E 'CFBundleIdentifier|UILaunchScreen|UILaunchStoryboard|MinimumOSVersion|UIRequiredDeviceCapabilities|DTSDKName|DTPlatformVersion|UIStatusBarHidden|UIViewControllerBasedStatusBarAppearance|UISupportedInterfaceOrientations|UIInterfaceOrientation|CADisableMinimumFrameDurationOnPhone|QMQZTargetFPS|QMQZDebugHUD|UIRequiresFullScreen' -A 3
 
       - name: Repack IPA
         shell: bash
@@ -158,19 +174,20 @@ jobs:
           IPA_PATH="dist/${OUT_NAME}"
           SIZE_MB=$(python3 -c "import os; print(f\"{os.path.getsize('${IPA_PATH}') / (1024*1024):.1f}\")")
           NOTES=$(cat <<EOF
-          iOS 3.16.2 全面屏 / 状态栏 / 横屏 / ${TARGET_FPS}Hz 显示验证包（基于 Release \`${SOURCE_TAG}\` 构建，未改动服务端地址与登录逻辑）：
-          - **包名（防 iOS 启动框缓存）**：\`${BUNDLE_ID}\`
-          - **全面屏修复**：移除旧 \`LaunchScreen.nib\` 与 \`UILaunchStoryboardName~iphone\`，由 Xcode \`ibtool\` 编译真实 \`LaunchScreen.storyboardc\`，并注入 \`NSBundle loadNibNamed:\` 兼容桥接避免 Unity 4.7 SplashScreen 崩溃
-          - **强制横屏 + 隐藏状态栏**：静态 Patch \`UnityAppController::application:supportedInterfaceOrientationsForWindow:\`（\`0x1e -> 0x18\`）+ 运行时 Hook \`UnityViewControllerBase\` / \`SplashScreenController\` / \`UIApplication\` + \`Info.plist\` 横屏与隐藏状态栏配置
-          - **${TARGET_FPS}Hz ProMotion 解锁**：\`CADisableMinimumFrameDurationOnPhone=True\` + \`CADisplayLink\` Hook（使用 \`preferredFrameRateRange\` 绕开 Unity 4.7 旧 \`frameInterval > 0\` 断言）
-          - **原包兼容性**：保留纯 \`arm64\` 与原 \`LC_VERSION_MIN_IPHONEOS\`（min=7.0, sdk=12.1），仅 \`ad-hoc\` 签名（\`${SIZE_MB} MiB\`），下载后请用你常用的 iPhone 签名工具签装测试。
+          iOS 3.16.2 全面屏 / 状态栏 / 横屏 / ${TARGET_FPS}Hz 显示验证包 **v2**（基于 Release \`${SOURCE_TAG}\` 构建，未改动服务端地址与登录逻辑）：
+          - **包名（全新 Bundle ID 彻底绕过 iOS 27 兼容框缓存）**：\`${BUNDLE_ID}\`
+          - **v2 核心修复（解除 iOS 27 16:9 兼容框与左侧竖排状态栏）**：
+            1. 使用 Apple \`vtool\` 将主程序 \`cmge\` 从 2018 年的 \`LC_VERSION_MIN_IPHONEOS (min=7.0, sdk=12.1)\` 升级为现代 \`LC_BUILD_VERSION (IOS, minos=${MIN_OS}, sdk=${TARGET_SDK})\`（严格低于 iOS 27 SDK，不会触发 UIScene 闪退，同时正式解锁 iOS 14+ \`UILaunchScreen\` 与 iOS 15+ ProMotion 120Hz）。
+            2. \`Info.plist\` 改用 Apple 原生 \`UILaunchScreen\` 空字典（移除旧 \`UILaunchStoryboardName\` / \`LaunchScreen.nib\`），并同步现代化 \`MinimumOSVersion=${MIN_OS}\`、\`UIRequiredDeviceCapabilities=[arm64]\`、\`DTSDKName=iphoneos${TARGET_SDK}\`、\`DTPlatformVersion=${TARGET_SDK}\`。
+            3. 开启 \`UIViewControllerBasedStatusBarAppearance=True\` 并 Hook \`UIViewController\` 与全部 Unity VC 的 \`prefersStatusBarHidden\` / \`prefersHomeIndicatorAutoHidden\`。
+          - **顶部诊断条（点击即可隐藏）**：显示运行时的真实 \`bundleID\`、Mach-O SDK、\`UIScreen.bounds\`、\`UIWindow.bounds\`、\`maxFPS\` 及签名后实际的 \`Info.plist\` 关键字段，便于一眼确认全面屏/高刷状态或排查签名工具篡改（\`${SIZE_MB} MiB\`）。
           EOF
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$IPA_PATH" --clobber
-            gh release edit "$RELEASE_TAG" --title "iOS 3.16.2 Display Test (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+            gh release edit "$RELEASE_TAG" --title "iOS 3.16.2 Display Test v2 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
           else
-            gh release create "$RELEASE_TAG" "$IPA_PATH" --title "iOS 3.16.2 Display Test (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+            gh release create "$RELEASE_TAG" "$IPA_PATH" --title "iOS 3.16.2 Display Test v2 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
           fi
 
       - name: Write build summary
@@ -181,8 +198,9 @@ jobs:
           {
             echo "### Build Result: \`${OUT_NAME}\` (${SIZE_MB} MiB)"
             echo "- **Bundle ID**: \`${BUNDLE_ID}\`"
-            echo "- **LaunchScreen**: Real \`LaunchScreen.storyboardc\` compiled with Xcode \`ibtool\` (legacy \`LaunchScreen.nib\` removed)"
-            echo "- **Display / Input Tweak**: \`Frameworks/libqmqz_display.dylib\` (arm64, LaunchScreen bridge + Landscape lock + StatusBar hidden + ${TARGET_FPS}Hz ProMotion)"
-            echo "- **Mach-O Patch**: \`0x1010792c4\` orientation mask \`0x1e -> 0x18\` + \`LC_LOAD_DYLIB\` appended in header padding; original \`LC_VERSION_MIN_IPHONEOS\` preserved"
+            echo "- **LaunchScreen**: Native iOS 14-27 \`UILaunchScreen = {}\` in \`Info.plist\` (legacy \`LaunchScreen.nib\` & \`UILaunchStoryboardName\` removed)"
+            echo "- **Mach-O SDK Upgrade**: \`vtool -replace -set-build-version ios ${MIN_OS} ${TARGET_SDK}\` + \`0x1010792c4\` Landscape mask + \`LC_LOAD_DYLIB\`"
+            echo "- **Display Tweak**: \`Frameworks/libqmqz_display.dylib\` (arm64, LaunchScreen bridge + Landscape lock + StatusBar hidden + ${TARGET_FPS}Hz ProMotion + tap-to-hide QMQZDebugHUD=${DEBUG_HUD})"
             echo "- **Release**: Published to GitHub Release \`${RELEASE_TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
