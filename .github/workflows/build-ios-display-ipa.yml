@@ -1,4 +1,4 @@
-name: Build iOS 3.16.2 Display Verification IPA (Fullscreen + 120Hz)
+name: Build iOS 3.16.2 Online IPA (Fullscreen + 120Hz + Private Server)
 
 on:
   workflow_dispatch:
@@ -9,9 +9,14 @@ on:
         default: "IOSipa"
         type: string
       bundle_id:
-        description: "Output CFBundleIdentifier (busts iOS 16:9 launch cache)"
+        description: "Output CFBundleIdentifier (retains v2 com.crisisfire.cmge.full2)"
         required: false
         default: "com.crisisfire.cmge.full2"
+        type: string
+      server_endpoint:
+        description: "Private server HTTP host:port to replace qmqzcdn.joygame.cn"
+        required: false
+        default: "101.32.95.157:18081"
         type: string
       target_fps:
         description: "Target FPS (30..120, default 120 for ProMotion)"
@@ -19,14 +24,14 @@ on:
         default: "120"
         type: string
       debug_hud:
-        description: "Enable compact tap-to-hide diagnostic HUD (true/false)"
+        description: "Enable compact tap-to-hide diagnostic HUD (true/false, default false in v3)"
         required: false
-        default: "true"
+        default: "false"
         type: string
       release_tag:
         description: "Target GitHub Release tag for publishing the built IPA"
         required: false
-        default: "ios-display-test"
+        default: "ios-online-v3"
         type: string
   push:
     branches:
@@ -46,9 +51,10 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOURCE_TAG: ${{ inputs.source_tag || 'IOSipa' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.crisisfire.cmge.full2' }}
+      SERVER_ENDPOINT: ${{ inputs.server_endpoint || '101.32.95.157:18081' }}
       TARGET_FPS: ${{ inputs.target_fps || '120' }}
-      DEBUG_HUD: ${{ inputs.debug_hud || 'true' }}
-      RELEASE_TAG: ${{ inputs.release_tag || 'ios-display-test' }}
+      DEBUG_HUD: ${{ inputs.debug_hud || 'false' }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'ios-online-v3' }}
       MIN_OS: "13.0"
       TARGET_SDK: "18.5"
 
@@ -68,7 +74,11 @@ jobs:
             echo "::error::Invalid target_fps (must be 30..120): $TARGET_FPS"
             exit 1
           fi
-          echo "OUT_NAME=CA-3.16.2-ios-fullscreen-${TARGET_FPS}fps-v2.ipa" >> "$GITHUB_ENV"
+          if [[ -n "$SERVER_ENDPOINT" && ! "$SERVER_ENDPOINT" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+            echo "::error::Invalid server_endpoint: $SERVER_ENDPOINT"
+            exit 1
+          fi
+          echo "OUT_NAME=CA-3.16.2-ios-online-${TARGET_FPS}fps-v3.ipa" >> "$GITHUB_ENV"
           mkdir -p work dist
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
@@ -132,6 +142,11 @@ jobs:
             HUD_FLAG=(--debug-hud)
           fi
 
+          SERVER_FLAG=()
+          if [[ -n "$SERVER_ENDPOINT" ]]; then
+            SERVER_FLAG=(--server-endpoint "$SERVER_ENDPOINT")
+          fi
+
           python3 scripts/patch_ios_ipa.py \
             --app-dir "$APP_DIR" \
             --dylib work/libqmqz_display.dylib \
@@ -139,6 +154,7 @@ jobs:
             --target-fps "$TARGET_FPS" \
             --min-os "$MIN_OS" \
             --sdk-ver "$TARGET_SDK" \
+            "${SERVER_FLAG[@]}" \
             "${HUD_FLAG[@]}"
 
       - name: Ad-hoc sign and verify Mach-O / plist / bundle integrity
@@ -167,27 +183,29 @@ jobs:
           (cd work/extracted && zip -qry -3 "$OUT_ABS" Payload)
           ls -lh "$OUT_ABS"
 
-      - name: Publish verification IPA to GitHub Release
+      - name: Publish online IPA v3 to GitHub Release
         shell: bash
         run: |
           set -euo pipefail
           IPA_PATH="dist/${OUT_NAME}"
           SIZE_MB=$(python3 -c "import os; print(f\"{os.path.getsize('${IPA_PATH}') / (1024*1024):.1f}\")")
           NOTES=$(cat <<EOF
-          iOS 3.16.2 全面屏 / 状态栏 / 横屏 / ${TARGET_FPS}Hz 显示验证包 **v2**（基于 Release \`${SOURCE_TAG}\` 构建，未改动服务端地址与登录逻辑）：
-          - **包名（全新 Bundle ID 彻底绕过 iOS 27 兼容框缓存）**：\`${BUNDLE_ID}\`
-          - **v2 核心修复（解除 iOS 27 16:9 兼容框与左侧竖排状态栏）**：
-            1. 使用 Apple \`vtool\` 将主程序 \`cmge\` 从 2018 年的 \`LC_VERSION_MIN_IPHONEOS (min=7.0, sdk=12.1)\` 升级为现代 \`LC_BUILD_VERSION (IOS, minos=${MIN_OS}, sdk=${TARGET_SDK})\`（严格低于 iOS 27 SDK，不会触发 UIScene 闪退，同时正式解锁 iOS 14+ \`UILaunchScreen\` 与 iOS 15+ ProMotion 120Hz）。
-            2. \`Info.plist\` 改用 Apple 原生 \`UILaunchScreen\` 空字典（移除旧 \`UILaunchStoryboardName\` / \`LaunchScreen.nib\`），并同步现代化 \`MinimumOSVersion=${MIN_OS}\`、\`UIRequiredDeviceCapabilities=[arm64]\`、\`DTSDKName=iphoneos${TARGET_SDK}\`、\`DTPlatformVersion=${TARGET_SDK}\`。
-            3. 开启 \`UIViewControllerBasedStatusBarAppearance=True\` 并 Hook \`UIViewController\` 与全部 Unity VC 的 \`prefersStatusBarHidden\` / \`prefersHomeIndicatorAutoHidden\`。
-          - **顶部诊断条（点击即可隐藏）**：显示运行时的真实 \`bundleID\`、Mach-O SDK、\`UIScreen.bounds\`、\`UIWindow.bounds\`、\`maxFPS\` 及签名后实际的 \`Info.plist\` 关键字段，便于一眼确认全面屏/高刷状态或排查签名工具篡改（\`${SIZE_MB} MiB\`）。
+          iOS 3.16.2 **v3 联机版 IPA**（基于稳定验证的 v2 显示补丁构建，对接独立 3.16.2 云端服务端）：
+          - **包名（沿用 v2）**：\`${BUNDLE_ID}\`
+          - **保留全部 v2 全面屏 / 高刷特性**：
+            - \`vtool\` \`LC_BUILD_VERSION (IOS, minos=${MIN_OS}, sdk=${TARGET_SDK})\` + 原生 \`UILaunchScreen = {}\` 全面屏无黑边；
+            - 强制横屏 + 隐藏状态栏与 Home 指示条 + ProMotion **${TARGET_FPS}Hz**；
+            - 默认关闭顶部黑色诊断条（\`QMQZDebugHUD=${DEBUG_HUD}\`）。
+          - **v3 联机改造**：
+            1. 无损重写 IL2CPP v16 \`global-metadata.dat\`，将 \`qmqzcdn.joygame.cn\`（含 \`/appstore56\`、备用 CDN IP 及异常上报地址）全部重定向至 **\`${SERVER_ENDPOINT}\`**。
+            2. 在 \`libqmqz_display.dylib\` 中 Hook \`GamePlatform\`（\`enterLoginView\` / \`logoutAndSowLoginView\` / \`showLoginWindow\` / \`getSdkId\` / \`getUserName\` / \`isLogined\`），绕过失效的 Hero/CMGE SDK 登录弹窗，自动生成并持久化本机独立账号 \`ios_xxxxxxxx\` 并派发 \`kPlatformNotificationLogin\` -> \`CMGEIosPlugin::userLoginSuccess:\` -> \`CMGEIOSDelegate::OnLoginSuccess\`，直连游戏服 \`101.32.95.157:12000\`（\`${SIZE_MB} MiB\`）。
           EOF
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$IPA_PATH" --clobber
-            gh release edit "$RELEASE_TAG" --title "iOS 3.16.2 Display Test v2 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+            gh release edit "$RELEASE_TAG" --title "iOS 3.16.2 Online Client v3 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
           else
-            gh release create "$RELEASE_TAG" "$IPA_PATH" --title "iOS 3.16.2 Display Test v2 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
+            gh release create "$RELEASE_TAG" "$IPA_PATH" --title "iOS 3.16.2 Online Client v3 (Fullscreen + ${TARGET_FPS}Hz)" --notes "$NOTES" --prerelease
           fi
 
       - name: Write build summary
@@ -198,9 +216,10 @@ jobs:
           {
             echo "### Build Result: \`${OUT_NAME}\` (${SIZE_MB} MiB)"
             echo "- **Bundle ID**: \`${BUNDLE_ID}\`"
-            echo "- **LaunchScreen**: Native iOS 14-27 \`UILaunchScreen = {}\` in \`Info.plist\` (legacy \`LaunchScreen.nib\` & \`UILaunchStoryboardName\` removed)"
+            echo "- **Server Endpoint**: \`${SERVER_ENDPOINT}\` (\`global-metadata.dat\` IL2CPP v16 patched & verified)"
+            echo "- **LaunchScreen**: Native iOS 14-27 \`UILaunchScreen = {}\` in \`Info.plist\`"
             echo "- **Mach-O SDK Upgrade**: \`vtool -replace -set-build-version ios ${MIN_OS} ${TARGET_SDK}\` + \`0x1010792c4\` Landscape mask + \`LC_LOAD_DYLIB\`"
-            echo "- **Display Tweak**: \`Frameworks/libqmqz_display.dylib\` (arm64, LaunchScreen bridge + Landscape lock + StatusBar hidden + ${TARGET_FPS}Hz ProMotion + tap-to-hide QMQZDebugHUD=${DEBUG_HUD})"
+            echo "- **Tweak**: \`Frameworks/libqmqz_display.dylib\` (arm64, Fullscreen + Landscape + StatusBar hidden + ${TARGET_FPS}Hz + Hero SDK login bypass + QMQZDebugHUD=${DEBUG_HUD})"
             echo "- **Release**: Published to GitHub Release \`${RELEASE_TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

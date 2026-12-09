@@ -270,6 +270,123 @@ def patch_info_plist(
     )
 
 
+IL2CPP_META_MAGIC = 0xFAB11BAF
+IL2CPP_META_V16 = 16
+IL2CPP_V16_HEADER_SIZE = 0xC0  # 24 int32 pairs: magic+version + 23 (offset, size) sections
+
+
+def _pad4(buf: bytearray) -> None:
+    rem = len(buf) & 3
+    if rem:
+        buf.extend(b"\x00" * (4 - rem))
+
+
+def patch_metadata_v16(meta_path: Path, server_endpoint: str) -> None:
+    """Redirect CDN & report URLs inside IL2CPP v16 global-metadata.dat cleanly."""
+    raw = meta_path.read_bytes()
+    magic, version = struct.unpack_from("<II", raw, 0)
+    if magic != IL2CPP_META_MAGIC or version != IL2CPP_META_V16:
+        raise AssertionError(f"Expected IL2CPP v16 metadata, got magic=0x{magic:08x} version={version}")
+
+    sections = []
+    for hdr_off in range(8, IL2CPP_V16_HEADER_SIZE, 8):
+        sec_off, sec_sz = struct.unpack_from("<ii", raw, hdr_off)
+        sections.append((hdr_off, sec_off, sec_sz))
+
+    ordered = sorted(sections, key=lambda x: (x[1], x[0]))
+    section_blobs = {}
+    for hdr_off, sec_off, sec_sz in ordered:
+        if sec_off < IL2CPP_V16_HEADER_SIZE or sec_off + sec_sz > len(raw):
+            raise AssertionError(f"Metadata section 0x{hdr_off:02x} out of bounds")
+        section_blobs[hdr_off] = bytearray(raw[sec_off : sec_off + sec_sz])
+
+    sl_blob = section_blobs[0x08]   # stringLiteral table (length, dataIndex)
+    sld_blob = section_blobs[0x10]  # stringLiteralData
+    if len(sl_blob) % 8 != 0:
+        raise AssertionError("stringLiteral table size is not a multiple of 8")
+    sl_count = len(sl_blob) // 8
+
+    replacements = {
+        "qmqzcdn.joygame.cn": server_endpoint,
+        "120.26.12.221": server_endpoint,
+        "http://qmqzcdn.joygame.cn/appstore56": f"http://{server_endpoint}/appstore56",
+        "http://qmqzcdn.joygame.cn/android26": f"http://{server_endpoint}/android26",
+        "http://qmqzcdn.joygame.cn/icon/medal/": f"http://{server_endpoint}/icon/medal/",
+        "http://qmqzcdn.joygame.cn/icon/rank/": f"http://{server_endpoint}/icon/rank/",
+        "http://qmqzcdn.joygame.cn/icon/achievement/": f"http://{server_endpoint}/icon/achievement/",
+        "http://123.57.188.21/clientcrash": f"http://{server_endpoint}/clientcrash",
+        "http://123.57.188.21/clientexception": f"http://{server_endpoint}/clientexception",
+    }
+
+    replaced = {}
+    old_ranges = []
+    for i in range(sl_count):
+        length, idx = struct.unpack_from("<II", sl_blob, i * 8)
+        s = sld_blob[idx : idx + length].decode("utf-8", errors="surrogateescape")
+        if s in replacements:
+            new_s = replacements[s]
+            enc = new_s.encode("utf-8")
+            new_idx = len(sld_blob)
+            sld_blob.extend(enc)
+            struct.pack_into("<II", sl_blob, i * 8, len(enc), new_idx)
+            replaced[i] = (s, new_s)
+            old_ranges.append((i, idx, idx + length))
+
+    if len(replaced) != len(replacements):
+        raise AssertionError(
+            f"Expected {len(replacements)} CDN/report literals in global-metadata.dat, patched {len(replaced)}: {replaced}"
+        )
+
+    # Scrub unreferenced old URL bytes so raw scans find zero stale CDN/report hosts
+    active_ranges = []
+    for i in range(sl_count):
+        length, idx = struct.unpack_from("<II", sl_blob, i * 8)
+        active_ranges.append((idx, idx + length))
+    for orig_i, r_start, r_end in old_ranges:
+        if any(not (e <= r_start or s >= r_end) for s, e in active_ranges):
+            raise AssertionError(f"Old URL byte range for lit[{orig_i}] is unexpectedly shared!")
+        sld_blob[r_start:r_end] = b"\x00" * (r_end - r_start)
+
+    _pad4(sld_blob)
+
+    # Reassemble all 23 sections contiguously with updated offsets
+    out = bytearray(IL2CPP_V16_HEADER_SIZE)
+    struct.pack_into("<II", out, 0, IL2CPP_META_MAGIC, IL2CPP_META_V16)
+    cursor = IL2CPP_V16_HEADER_SIZE
+    for hdr_off, _, _ in ordered:
+        blob = section_blobs[hdr_off]
+        struct.pack_into("<ii", out, hdr_off, cursor, len(blob))
+        out.extend(blob)
+        cursor += len(blob)
+
+    meta_path.write_bytes(out)
+
+    # Full readback & structural verification
+    rb = meta_path.read_bytes()
+    rb_magic, rb_ver = struct.unpack_from("<II", rb, 0)
+    assert rb_magic == IL2CPP_META_MAGIC and rb_ver == IL2CPP_META_V16
+    rb_secs = [struct.unpack_from("<ii", rb, h) for h in range(8, IL2CPP_V16_HEADER_SIZE, 8)]
+    rb_cursor = IL2CPP_V16_HEADER_SIZE
+    for sec_off, sec_sz in sorted(rb_secs, key=lambda x: x[0]):
+        assert sec_off == rb_cursor, f"Metadata gap/overlap: expected 0x{rb_cursor:x}, got 0x{sec_off:x}"
+        rb_cursor += sec_sz
+    assert rb_cursor == len(rb), f"Metadata end 0x{rb_cursor:x} != file size 0x{len(rb):x}"
+    for forbidden in (b"qmqzcdn.joygame.cn", b"120.26.12.221", b"123.57.188.21"):
+        assert forbidden not in rb, f"Residual {forbidden!r} found in patched global-metadata.dat!"
+    rb_sl_off, rb_sl_sz = struct.unpack_from("<ii", rb, 0x08)
+    rb_sld_off, rb_sld_sz = struct.unpack_from("<ii", rb, 0x10)
+    for i in range(rb_sl_sz // 8):
+        ln, ix = struct.unpack_from("<II", rb, rb_sl_off + i * 8)
+        assert ix + ln <= rb_sld_sz, f"stringLiteral[{i}] out of bounds"
+        if i in replaced:
+            got = rb[rb_sld_off + ix : rb_sld_off + ix + ln].decode("utf-8")
+            assert got == replaced[i][1], f"lit[{i}] mismatch: got {got!r}, want {replaced[i][1]!r}"
+
+    print(
+        f"[metadata] Patched IL2CPP v16 global-metadata.dat verified ({len(rb)} bytes, {len(replaced)} URLs -> {server_endpoint})"
+    )
+
+
 def patch_app_bundle(
     app_dir: Path,
     dylib_path: Path,
@@ -278,6 +395,7 @@ def patch_app_bundle(
     debug_hud: bool,
     min_os: str,
     sdk_ver: str,
+    server_endpoint: str = "",
 ) -> None:
     if not app_dir.is_dir():
         raise FileNotFoundError(f"App bundle not found: {app_dir}")
@@ -314,7 +432,14 @@ def patch_app_bundle(
     exe_name = pl["CFBundleExecutable"]
     patch_macho(app_dir / exe_name)
 
-    # 5. Patch Info.plist
+    # 5. Patch IL2CPP v16 global-metadata.dat server URLs (when server_endpoint is set)
+    if server_endpoint:
+        meta_path = app_dir / "Data" / "Managed" / "Metadata" / "global-metadata.dat"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"global-metadata.dat not found: {meta_path}")
+        patch_metadata_v16(meta_path, server_endpoint)
+
+    # 6. Patch Info.plist
     patch_info_plist(
         plist_path,
         bundle_id=bundle_id,
@@ -324,7 +449,7 @@ def patch_app_bundle(
         sdk_ver=sdk_ver,
     )
 
-    # 6. Final bundle assertions
+    # 7. Final bundle assertions
     assert not (app_dir / "LaunchScreen.nib").exists(), "Legacy LaunchScreen.nib still exists!"
     assert not (app_dir / "LaunchScreen.storyboardc").exists(), "Stale LaunchScreen.storyboardc still exists!"
     assert (app_dir / "Frameworks" / "libqmqz_display.dylib").is_file(), "libqmqz_display.dylib missing!"
@@ -341,6 +466,7 @@ def main() -> None:
     ap.add_argument("--debug-hud", action="store_true", help="Enable compact tap-to-hide diagnostic HUD")
     ap.add_argument("--min-os", default="13.0")
     ap.add_argument("--sdk-ver", default="18.5")
+    ap.add_argument("--server-endpoint", default="", help="Redirect qmqzcdn.joygame.cn to host:port (e.g. 101.32.95.157:18081)")
     args = ap.parse_args()
 
     if not (30 <= args.target_fps <= 120):
@@ -354,6 +480,7 @@ def main() -> None:
         debug_hud=args.debug_hud,
         min_os=args.min_os.strip(),
         sdk_ver=args.sdk_ver.strip(),
+        server_endpoint=args.server_endpoint.strip(),
     )
 
 

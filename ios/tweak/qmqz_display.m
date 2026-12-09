@@ -346,6 +346,83 @@ static void qmqz_patchViewControllerClass(const char *clsName, BOOL lockLandscap
     }
 }
 
+// --- Hero / CMGE SDK Login Bypass (GamePlatform -> kPlatformNotificationLogin) ---
+
+static NSString *qmqz_localAccountID(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        id plistID = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"QMQZAccountID"];
+        if ([plistID isKindOfClass:[NSString class]] && [(NSString *)plistID length] > 0) {
+            cached = [(NSString *)plistID copy];
+            return;
+        }
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSString *saved = [ud stringForKey:@"QMQZLocalAccountID"];
+        if (saved.length > 0) {
+            cached = [saved copy];
+            return;
+        }
+        NSString *raw = [[[UIDevice currentDevice] identifierForVendor] UUIDString];
+        if (raw.length == 0) {
+            raw = [[NSUUID UUID] UUIDString];
+        }
+        NSString *hex = [[raw stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
+        NSString *suffix = (hex.length >= 8) ? [hex substringToIndex:8] : hex;
+        cached = [[NSString stringWithFormat:@"ios_%@", suffix] copy];
+        [ud setObject:cached forKey:@"QMQZLocalAccountID"];
+        [ud synchronize];
+    });
+    return cached;
+}
+
+static void qmqz_triggerLocalSDKLogin(void) {
+    // Ensure CMGEIosPlugin singleton exists and is observing kPlatformNotificationLogin
+    Class pluginCls = objc_getClass("CMGEIosPlugin");
+    SEL sharedSel = NSSelectorFromString(@"sharedHandler");
+    if (pluginCls && [pluginCls respondsToSelector:sharedSel]) {
+        id (*msgSendCls)(Class, SEL) = (id (*)(Class, SEL))objc_msgSend;
+        (void)msgSendCls(pluginCls, sharedSel);
+    }
+
+    NSString *uid = qmqz_localAccountID();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSDictionary *payload = @{
+            @"login_is_success": @YES,
+            @"login_access_code": @"0",
+            @"login_herou_access_token": @"qmqz_local_token",
+        };
+        NSLog(@"[qmqz_display] Bypassing Hero SDK login -> posting kPlatformNotificationLogin (uid=%@)", uid);
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"kPlatformNotificationLogin"
+                                                            object:payload];
+    });
+}
+
+static int qmqz_gpEnterLoginView(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    qmqz_triggerLocalSDKLogin();
+    return 0;
+}
+
+static void qmqz_gpShowLoginWindow(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    qmqz_triggerLocalSDKLogin();
+}
+
+static void qmqz_gpNoOp(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+}
+
+static BOOL qmqz_gpIsLogined(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+
+static NSString *qmqz_gpAccountString(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return qmqz_localAccountID();
+}
+
 __attribute__((constructor))
 static void qmqz_display_init(void) {
     @autoreleasepool {
@@ -418,7 +495,20 @@ static void qmqz_display_init(void) {
             );
         }
 
-        // 6. Schedule optional diagnostic HUD after Unity creates its window
+        // 6. Bypass dead Hero/CMGE GamePlatform SDK login & provide stable local account ID
+        Class gpCls = objc_getClass("GamePlatform");
+        if (gpCls) {
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"enterLoginView"), (IMP)qmqz_gpEnterLoginView, "i@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"logoutAndSowLoginView"), (IMP)qmqz_gpEnterLoginView, "i@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"showLoginWindow"), (IMP)qmqz_gpShowLoginWindow, "v@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"enterUserCenterView"), (IMP)qmqz_gpNoOp, "v@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"isLogined"), (IMP)qmqz_gpIsLogined, "B@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"getSdkId"), (IMP)qmqz_gpAccountString, "@@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"getUserId"), (IMP)qmqz_gpAccountString, "@@:");
+            qmqz_replaceMethod(gpCls, NSSelectorFromString(@"getUserName"), (IMP)qmqz_gpAccountString, "@@:");
+        }
+
+        // 7. Schedule optional diagnostic HUD after Unity creates its window (off by default in v3)
         if (qmqz_debugHUDEnabled()) {
             [[NSNotificationCenter defaultCenter]
                 addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -435,8 +525,9 @@ static void qmqz_display_init(void) {
             }];
         }
 
-        NSLog(@"[qmqz_display] Initialized v2: %@ targetFPS=%ld debugHUD=%d",
-              qmqz_readMainBinaryBuildInfo(), (long)qmqz_targetFPS(), qmqz_debugHUDEnabled() ? 1 : 0);
+        NSLog(@"[qmqz_display] Initialized v3: %@ targetFPS=%ld debugHUD=%d sdkBypass=%d uid=%@",
+              qmqz_readMainBinaryBuildInfo(), (long)qmqz_targetFPS(),
+              qmqz_debugHUDEnabled() ? 1 : 0, gpCls ? 1 : 0, qmqz_localAccountID());
     }
 }
 
