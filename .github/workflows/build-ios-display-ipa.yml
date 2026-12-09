@@ -154,8 +154,8 @@ jobs:
             --target-fps "$TARGET_FPS" \
             --min-os "$MIN_OS" \
             --sdk-ver "$TARGET_SDK" \
-            "${SERVER_FLAG[@]}" \
-            "${HUD_FLAG[@]}"
+            ${SERVER_FLAG[@]+"${SERVER_FLAG[@]}"} \
+            ${HUD_FLAG[@]+"${HUD_FLAG[@]}"}
 
       - name: Ad-hoc sign and verify Mach-O / plist / bundle integrity
         shell: bash
